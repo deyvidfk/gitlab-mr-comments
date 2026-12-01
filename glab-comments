@@ -1,0 +1,431 @@
+#!/bin/bash
+# ==============================================================================
+# SCRIPT: glab-comments
+# ==============================================================================
+# DESCRICAO:
+#   Extrai, estrutura e formata comentários, threads e metadados de Merge
+#   Requests do GitLab. Projetado para leitura humana e para otimização de
+#   contexto no consumo por LLMs (Claude, GitHub Copilot).
+#
+# REQUISITOS:
+#   - glab (GitLab CLI autenticado)
+#   - jq (Processador JSON)
+#   - git (Gerenciador de repositório)
+#
+# ARGUMENTOS E BANDEIRAS:
+#   <ID_DO_MR>        (Obrigatório) ID numérico do Merge Request.
+#   -c, --cached      (Opcional)    Usa cache local se disponível.
+#   -s, --compact     (Opcional)    Modo resumido para economia de tokens em IAs.
+#   -u, --unresolved  (Opcional)    Filtra apenas discussões pendentes.
+#       --clear-cache (Isolado)     Remove todo o diretório de cache local e sai.
+#   -h, --help        (Opcional)    Exibe a documentação de ajuda.
+#
+# CONFIGURAÇÃO DE CACHE (PADRÃO XDG):
+#   A pasta padrão é ~/.cache/glab-comments (Padrão de mercado Linux/XDG).
+#   Você pode personalizar o caminho definindo a variável de ambiente:
+#     export GLAB_COMMENTS_CACHE_DIR="/seu/caminho/personalizado"
+#
+# CONSIDERACÕES DE SEGURANÇA:
+#   1. Permissões de Arquivo: O script força umask 077 para que os arquivos
+#      de cache pertencam exclusivamente ao seu usuário (rwx------).
+#   2. Vazamento de Dados (DLP): Envie o output apenas para LLMs corporativas
+#      homologadas pela sua empresa.
+#   3. Limpeza Temporária: Gravação atômica via mktemp + traps.
+# ==============================================================================
+
+# Habilita modo estrito de execução
+set -euo pipefail
+
+# Garante permissões estritas para arquivos/pastas criados pelo script (rwx------)
+umask 077
+
+# --- CONFIGURAÇÃO DA PASTA DE CACHE ---
+readonly BASE_CACHE_DIR="${GLAB_COMMENTS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/glab-comments}"
+readonly SCRIPT_NAME="glab-comments"
+
+# --- VARIÁVEIS DE ESTADO ---
+USE_CACHE=false
+COMPACT_MODE=false
+UNRESOLVED_ONLY=false
+CLEAR_CACHE_MODE=false
+TARGET_MR_ID=""
+
+SERVER_HOSTNAME=""
+PROJECT_PATH=""
+ENCODED_PROJECT_PATH=""
+
+# --- LOGGERS (Saídas direcionadas para stderr) ---
+log_info()    { echo "🔍 $1" >&2; }
+log_success() { echo "✅ $1" >&2; }
+log_warn()    { echo "⚠️ $1" >&2; }
+log_error()   { echo "❌ Erro: $1" >&2; }
+
+# --- EXIBIÇÃO DE AJUDA ---
+show_help() {
+    cat <<EOF
+Uso: ${SCRIPT_NAME} [OPÇÕES] <ID_DO_MR>
+
+Opções:
+  -c, --cached       Utiliza o cache local se disponível (evita chamadas de rede).
+  -s, --compact      Modo resumido otimizado para economia de tokens em IAs.
+  -u, --unresolved   Filtra e exibe apenas discussões pendentes (⏳ PENDENTE).
+      --clear-cache  Remove totalmente a pasta de cache local e encerra.
+  -h, --help         Exibe esta documentação de ajuda.
+
+Variável de Ambiente para Cache Personalizado:
+  GLAB_COMMENTS_CACHE_DIR="/caminho/customizado" (Atual: ${BASE_CACHE_DIR})
+
+Exemplos:
+  ${SCRIPT_NAME} 125
+  ${SCRIPT_NAME} -c -s -u 125
+  ${SCRIPT_NAME} --clear-cache
+EOF
+    exit 0
+}
+
+# --- GERENCIAMENTO ISOLADO DE CACHE ---
+clear_all_cache() {
+    if [[ -d "${BASE_CACHE_DIR}" ]]; then
+        log_info "Removendo diretório de cache: ${BASE_CACHE_DIR}"
+        rm -rf "${BASE_CACHE_DIR}"
+        log_success "Todo o cache local foi removido com sucesso!"
+    else
+        log_warn "O diretório de cache não existe ou já está limpo: ${BASE_CACHE_DIR}"
+    fi
+    exit 0
+}
+
+# --- PARSER DE ARGUMENTOS ---
+parse_cli_arguments() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -c|--cached)
+                USE_CACHE=true
+                shift
+                ;;
+            -s|--compact)
+                COMPACT_MODE=true
+                shift
+                ;;
+            -u|--unresolved)
+                UNRESOLVED_ONLY=true
+                shift
+                ;;
+            --clear-cache)
+                CLEAR_CACHE_MODE=true
+                shift
+                ;;
+            -h|--help)
+                show_help
+                ;;
+            *)
+                if [[ -z "${TARGET_MR_ID}" && "$1" =~ ^[0-9]+$ ]]; then
+                    TARGET_MR_ID="$1"
+                else
+                    log_error "Opção ou argumento inválido recebido: '$1'"
+                    echo "Execute '${SCRIPT_NAME} --help' para instruções de uso." >&2
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ "${CLEAR_CACHE_MODE}" == "true" ]]; then
+        clear_all_cache
+    fi
+
+    if [[ -z "${TARGET_MR_ID}" ]]; then
+        log_error "O ID numérico do Merge Request é obrigatório."
+        echo "Execute '${SCRIPT_NAME} --help' para instruções de uso." >&2
+        exit 1
+    fi
+}
+
+# --- PROGRAMAÇÃO DEFENSIVA: VALIDAÇÕES ---
+validate_system_dependencies() {
+    local -r required_commands=("glab" "jq" "git")
+    for cmd in "${required_commands[@]}"; do
+        if ! command -v "${cmd}" &> /dev/null; then
+            log_error "A ferramenta necessária '${cmd}' não foi encontrada no PATH do sistema."
+            exit 1
+        fi
+    done
+}
+
+validate_git_repository() {
+    if ! git rev-parse --is-inside-work-tree &> /dev/null; then
+        log_error "Este comando precisa ser executado dentro da árvore de um repositório Git."
+        exit 1
+    fi
+}
+
+# --- SOLID: EXTRAÇÃO DE DADOS DO REMOTO ---
+extract_remote_project_info() {
+    local remote_url
+    remote_url=$(git config --get remote.origin.url || echo "")
+
+    if [[ -z "${remote_url}" ]]; then
+        log_error "Não foi possível identificar a propriedade 'remote.origin.url'."
+        exit 1
+    fi
+
+    SERVER_HOSTNAME=$(echo "${remote_url}" | sed -E 's#^(git@|https?://)([^:/]+)[:/].*#\2#')
+    PROJECT_PATH=$(echo "${remote_url}" \
+        | sed -E 's#^(git@[^:]+:|https?://[^/]+/)##' \
+        | sed 's/\.git$//')
+
+    if [[ -z "${SERVER_HOSTNAME}" || -z "${PROJECT_PATH}" ]]; then
+        log_error "Falha ao extrair hostname e caminho do projeto a partir da URL: ${remote_url}"
+        exit 1
+    fi
+
+    ENCODED_PROJECT_PATH="${PROJECT_PATH//"/"/"%2F"}"
+}
+
+# --- GERENCIAMENTO DE CACHE ATÔMICO ---
+download_api_data_to_cache() {
+    local -r encoded_project="$1"
+    local -r mr_id="$2"
+    local -r cache_mr_file="$3"
+    local -r cache_disc_file="$4"
+    local -r cache_meta_file="$5"
+
+    log_info "Buscando dados atualizados via API do GitLab..."
+
+    local -r temp_mr_file=$(mktemp)
+    local -r temp_disc_file=$(mktemp)
+    
+    trap 'rm -f "${temp_mr_file}" "${temp_disc_file}"' EXIT
+
+    if ! glab api "projects/${encoded_project}/merge_requests/${mr_id}" > "${temp_mr_file}" 2> /dev/null; then
+        log_error "Falha ao consultar metadados do MR #${mr_id} na API."
+        exit 1
+    fi
+
+    if ! glab api "projects/${encoded_project}/merge_requests/${mr_id}/discussions" --paginate > "${temp_disc_file}" 2> /dev/null; then
+        log_error "Falha ao consultar discussões do MR #${mr_id} na API."
+        exit 1
+    fi
+
+    mv "${temp_mr_file}" "${cache_mr_file}"
+    mv "${temp_disc_file}" "${cache_disc_file}"
+    date "+%Y-%m-%d %H:%M:%S" > "${cache_meta_file}"
+}
+
+# --- RENDERIZADORES DE SAÍDA ---
+
+render_full_report() {
+    local -r mr_file="$1"
+    local -r disc_file="$2"
+    local -r data_source_label="$3"
+    local -r cache_dir_path="$4"
+    local -r unresolved_only_flag="$5"
+
+    local -r mr_url=$(jq -r '.web_url' "${mr_file}")
+
+    # Cabeçalho do MR
+    jq -r \
+      --arg mr_url "${mr_url}" \
+      --arg data_source "${data_source_label}" \
+      --arg cache_path "${cache_dir_path}" \
+      '
+      "🤖 AI CONTEXT & INSTRUCTIONS:\n" +
+      "  - Este documento contém dados de Code Review de um Merge Request do GitLab.\n" +
+      "  - PRIORIDADE: Os itens estão ORDENADOS POR STATUS. Resolva primeiro [⏳ PENDENTE].\n" +
+      "  - REFERÊNCIA: Use as referências ARQUIVO:LINHA para alterar o código local.\n" +
+      "  - SEGURANÇA: Conteúdo interno/proprietário. Use apenas em IAs homologadas.\n\n" +
+      "================================================================================\n" +
+      "📌 MERGE REQUEST HEADER\n" +
+      "================================================================================\n" +
+      "• Projeto ID:       " + (.project_id | tostring) + "\n" +
+      "• Merge Request:    #" + (.iid | tostring) + " - " + .title + "\n" +
+      "• Autor:            " + .author.name + " (@" + .author.username + ")\n" +
+      "• Status:           " + (.state | ascii_upcase) + "\n" +
+      "• Branches:         " + .source_branch + " ➔ " + .target_branch + "\n" +
+      "• Criado em:        " + .created_at + "\n" +
+      "• Total Comentários: " + (.user_notes_count | tostring) + "\n" +
+      "• Fonte dos Dados:  " + $data_source + "\n" +
+      "• Pasta de Cache:   " + $cache_path + "\n" +
+      "• Link do MR:       " + $mr_url + "\n\n" +
+      "📝 Descrição:\n" + (if (.description // "") == "" then "[Sem descrição]" else .description end) + "\n" +
+      "================================================================================\n"
+    ' "${mr_file}"
+
+    # Discussões agrupadas e ordenadas por Status e Arquivo
+    jq -r \
+      --arg mr_url "${mr_url}" \
+      --argjson unresolved_only "${unresolved_only_flag}" \
+      '
+      [
+        if type == "array" then .[] else empty end
+        | .id as $disc_id
+        | (.notes | map(select(.system == false))) as $user_notes
+        | select(($user_notes | length) > 0)
+        | $user_notes[0] as $root
+        | ($user_notes[1:]) as $replies
+        | (if $root.resolvable then $root.resolved else false end) as $is_resolved
+        | select(($unresolved_only == false) or ($is_resolved == false))
+        
+        | (if $root.resolvable then (if $root.resolved then 3 else 1 end) else 2 end) as $rank
+        
+        | {
+            rank: $rank,
+            disc_id: $disc_id,
+            root: $root,
+            replies: $replies,
+            file: ($root.position.new_path // $root.position.old_path // "Geral"),
+            line: ($root.position.new_line // $root.position.old_line // 0)
+          }
+      ]
+      | sort_by(.rank, .file, .line)
+      | .[]
+      
+      | (if .root.type == "DiffNote" then
+          "📄 ARQUIVO / LINHA: " + .file + ":" + (.line | tostring) +
+          "\n🔗 LINK DO DIFF:    " + $mr_url + "/diffs#note_" + (.root.id | tostring)
+         else
+          "📌 TIPO:             Comentário Geral (Sem arquivo vinculado)"
+         end) as $location_info
+
+      | (if .root.resolvable then
+          (if .root.resolved then 
+            "✅ RESOLVIDO (por @" + (.root.resolved_by.username // "desconhecido") + ")" 
+           else 
+            "⏳ PENDENTE" 
+           end)
+         else
+          "ℹ️ NOTA INFORMATIVA"
+         end) as $status_info
+
+      | (if (.root.award_emoji // [] | length) > 0 then
+          "\n🎭 REAÇÕES:        " + (.root.award_emoji | map(.name) | join(", "))
+         else
+          ""
+         end) as $emojis
+
+      | "\n--------------------------------------------------------------------------------\n" +
+        "🧵 DISCUSSÃO ID: " + .disc_id + "\n" +
+        "🆔 NOTA RAIZ ID: " + (.root.id | tostring) + "\n" +
+        "⚡ STATUS:        " + $status_info + "\n" +
+        $location_info + "\n" +
+        "🔗 LINK DIRETO:    " + $mr_url + "#note_" + (.root.id | tostring) + "\n" +
+        "--------------------------------------------------------------------------------\n" +
+        "👤 AUTOR:          " + .root.author.name + " (@" + .root.author.username + ")\n" +
+        "📅 DATA:           " + .root.created_at +
+        $emojis + "\n\n" +
+        "💬 COMENTÁRIO:\n" + .root.body + "\n" +
+        
+        (if (.replies | length) > 0 then
+          "\n   ┌── 💬 RESPOSTAS (" + ((.replies | length) | tostring) + ") ───────────────────────────────\n" +
+          (.replies | map(
+            "   │ 👤 " + .author.name + " (@" + .author.username + ") | 🆔 " + (.id | tostring) + " | 📅 " + .created_at + "\n" +
+            "   │ 💬 " + (.body | gsub("\n"; "\n   │    "))
+          ) | join("\n   │───────────────────────────────────────────────────────────\n")) +
+          "\n   └───────────────────────────────────────────────────────────\n"
+         else
+          ""
+         end)
+    ' "${disc_file}"
+}
+
+render_compact_report() {
+    local -r mr_file="$1"
+    local -r disc_file="$2"
+    local -r unresolved_only_flag="$3"
+
+    jq -r '
+      "=== MR #" + (.iid | tostring) + ": " + .title + " ===" +
+      "\nURL: " + .web_url +
+      "\nBRANCHES: " + .source_branch + " -> " + .target_branch + "\n"
+    ' "${mr_file}"
+
+    # Modo compacto com âncoras #note_ID nativas do GitLab
+    jq -r \
+      --argjson unresolved_only "${unresolved_only_flag}" \
+      '
+      [
+        if type == "array" then .[] else empty end
+        | .id as $disc_id
+        | (.notes | map(select(.system == false))) as $user_notes
+        | select(($user_notes | length) > 0)
+        | $user_notes[0] as $root
+        | ($user_notes[1:]) as $replies
+        | (if $root.resolvable then $root.resolved else false end) as $is_resolved
+        | select(($unresolved_only == false) or ($is_resolved == false))
+        
+        | (if $root.resolvable then (if $root.resolved then 3 else 1 end) else 2 end) as $rank
+        
+        | {
+            rank: $rank,
+            disc_id: $disc_id,
+            root: $root,
+            replies: $replies,
+            file: ($root.position.new_path // $root.position.old_path // "Geral"),
+            line: ($root.position.new_line // $root.position.old_line // 0)
+          }
+      ]
+      | sort_by(.rank, .file, .line)
+      | .[]
+
+      | (if .root.resolvable then
+          (if .root.resolved then "[RESOLVED]" else "[PENDING]" end)
+         else
+          "[NOTE]"
+         end) as $status
+
+      | (if .root.type == "DiffNote" then (.file + ":" + (.line | tostring)) else "General" end) as $loc
+
+      | "\n(Disc: " + .disc_id + ") - " + $status + " - " + $loc +
+        "\n  #note_" + (.root.id | tostring) + " @" + .root.author.username + ": " + .root.body +
+        (if (.replies | length) > 0 then
+          "\n" + (.replies | map("    ↳ #note_" + (.id | tostring) + " @" + .author.username + ": " + .body) | join("\n"))
+         else
+          ""
+         end)
+    ' "${disc_file}"
+}
+
+# --- FLUXO PRINCIPAL (MAIN) ---
+main() {
+    parse_cli_arguments "$@"
+    validate_system_dependencies
+    validate_git_repository
+    extract_remote_project_info
+
+    local -r target_cache_dir="${BASE_CACHE_DIR}/${SERVER_HOSTNAME}/${PROJECT_PATH}/mr_${TARGET_MR_ID}"
+    mkdir -p "${target_cache_dir}"
+
+    local -r cache_mr_file="${target_cache_dir}/header.json"
+    local -r cache_disc_file="${target_cache_dir}/discussions.json"
+    local -r cache_meta_file="${target_cache_dir}/meta.txt"
+
+    local data_source_label=""
+
+    if [[ "${USE_CACHE}" == "true" ]]; then
+        if [[ -f "${cache_mr_file}" && -f "${cache_disc_file}" && -f "${cache_meta_file}" ]]; then
+            local -r cache_time=$(cat "${cache_meta_file}")
+            log_info "Carregando dados do cache local..."
+            data_source_label="CACHE LOCAL (Obtido em: ${cache_time})"
+        else
+            log_warn "Cache local não encontrado. Realizando requisição à API..."
+            download_api_data_to_cache "${ENCODED_PROJECT_PATH}" "${TARGET_MR_ID}" "${cache_mr_file}" "${cache_disc_file}" "${cache_meta_file}"
+            local -r cache_time=$(cat "${cache_meta_file}")
+            data_source_label="REMOTO (GitLab API - Fallback em: ${cache_time})"
+        fi
+    else
+        download_api_data_to_cache "${ENCODED_PROJECT_PATH}" "${TARGET_MR_ID}" "${cache_mr_file}" "${cache_disc_file}" "${cache_meta_file}"
+        local -r cache_time=$(cat "${cache_meta_file}")
+        data_source_label="REMOTO (GitLab API em: ${cache_time})"
+    fi
+
+    if [[ "${COMPACT_MODE}" == "true" ]]; then
+        render_compact_report "${cache_mr_file}" "${cache_disc_file}" "${UNRESOLVED_ONLY}"
+    else
+        render_full_report "${cache_mr_file}" "${cache_disc_file}" "${data_source_label}" "${target_cache_dir}" "${UNRESOLVED_ONLY}"
+    fi
+
+    log_success "Concluído!"
+}
+
+main "$@"
